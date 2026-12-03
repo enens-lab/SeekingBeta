@@ -80,7 +80,7 @@ done
 
 log "/etc/letsencrypt (sudo)"
 sudo tar czf "$WORK/bundle/letsencrypt.tgz" -C /etc letsencrypt
-sudo chown ec2-user:ec2-user "$WORK/bundle/letsencrypt.tgz"
+sudo chown "$(id -un):$(id -gn)" "$WORK/bundle/letsencrypt.tgz"   # ec2-user on EC2, ubuntu on Lightsail
 
 printf 'exported_at=%s\nsource_host=%s\nrepo_commit=%s\nproject=%s\n' "$STAMP" "$(hostname)" "$(git rev-parse --short HEAD)" "$PROJECT" > "$WORK/bundle/MANIFEST"
 tar czf "$OUT" -C "$WORK" bundle

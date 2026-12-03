@@ -11,7 +11,8 @@ set -euo pipefail
 # the crontab and the small home dirs, then starts postgres, prophecy-api and
 # frontend (no divination: stock predictions are the daily RunPod sweep, served
 # from a file). Nothing is built when the bundle carries images.
-# Refuses to overwrite a volume that existed before this run and has data unless FORCE=1.
+# Refuses to run at all (nothing changed) when the box's Postgres or SQLite volume
+# already holds data, unless FORCE=1, which replaces the box's files and both volumes.
 # ==============================================================================
 BUNDLE="${1:?path to seekingbeta-state-<ts>.tgz}"
 HOME_DIR="$(getent passwd "$(id -un)" | cut -d: -f6)"
@@ -19,11 +20,34 @@ REPO="${SEEKINGBETA_REPO:-$HOME_DIR/seekingbeta}"
 cd "$REPO"
 # compose project name = directory name -> image tags <project>-prophecy-api and
 # volumes <project>_postgres_data, the same on the old box (also "seekingbeta").
-PROJECT="$(basename "$REPO")"
+PROJECT="$(basename "$REPO" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
 DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 
 log() { echo "[import-state] $(date -u +%FT%TZ) $*"; }
+
+# Check BEFORE changing anything: is this box already holding data (a box in use,
+# or an earlier import that stopped part-way)? It must also run before compose
+# creates the containers, because Docker then copies the image's content into an
+# empty named volume (prophecy-api's /app/data ships a stub pythia.db) and no
+# volume looks empty any more. On 2026-12-03 a check made after that point skipped
+# the real user DB and the stub was served until it was restored by hand.
+docker image inspect alpine >/dev/null 2>&1 || docker pull -q alpine >/dev/null 2>&1 \
+  || { log "alpine image unavailable (needed to inspect and restore volumes); nothing changed"; exit 1; }
+HAS_DATA=""
+for vol in postgres_data prophecy_data; do
+  name="${PROJECT}_${vol}"
+  docker volume inspect "$name" >/dev/null 2>&1 || continue
+  if ! out="$(docker run --rm -v "$name":/data alpine sh -c 'ls -A /data')"; then
+    log "could not inspect volume $name; nothing changed"; exit 1
+  fi
+  [ -n "$out" ] && HAS_DATA="$HAS_DATA $name"
+done
+if [ -n "$HAS_DATA" ] && [ "${FORCE:-0}" != "1" ]; then
+  log "these volumes already hold data:$HAS_DATA"
+  log "nothing changed. This script sets up a NEW box; FORCE=1 replaces this box's files and both volumes with the bundle's copies."
+  exit 1
+fi
 
 # Everything on the old box is addressed as /home/ec2-user/...: the crontab, the
 # ops scripts' REPO default, the certbot renewal hooks. On a box whose user is
@@ -67,29 +91,14 @@ else
   log "no images in bundle -> building prophecy-api + frontend here (slow on 2 GB)"
   $DC build prophecy-api frontend 2>&1 | grep -E "naming to|ERROR" || true
 fi
-docker pull -q alpine >/dev/null 2>&1 || true
 
 # Let compose create the named volumes (with its labels) BEFORE restoring into
 # them: a volume created by hand makes `up` complain it "was not created by
 # Docker Compose". --no-start creates containers + volumes without running them.
-# Check for existing data BEFORE `up --no-start`: creating the containers makes
-# Docker copy the image's content into an empty named volume (prophecy-api's
-# /app/data ships a stub pythia.db), so after that no volume looks empty. On
-# 2026-12-03 a check made after that point skipped the real user DB and the stub
-# was served until it was restored by hand. A volume that already holds data (a
-# box in use, or an earlier import that stopped part-way and left the stub) stops
-# the import unless FORCE=1; a probe that cannot run counts as data.
-HAS_DATA=""
-for vol in postgres_data prophecy_data; do
-  name="${PROJECT}_${vol}"
-  docker volume inspect "$name" >/dev/null 2>&1 || continue
-  out="$(docker run --rm -v "$name":/data alpine sh -c 'ls -A /data' 2>/dev/null)" || out="(probe failed)"
-  [ -n "$out" ] && HAS_DATA="$HAS_DATA $name"
-done
-if [ -n "$HAS_DATA" ] && [ "${FORCE:-0}" != "1" ]; then
-  log "these volumes already hold data:$HAS_DATA"
-  log "nothing restored. Re-run with FORCE=1 to replace them with the bundle's copies."
-  exit 1
+if [ -n "$HAS_DATA" ]; then
+  # FORCE=1 on a box in use: never swap a data directory under a running database.
+  log "FORCE=1: stopping postgres, prophecy-api and frontend before replacing their volumes"
+  $DC stop postgres prophecy-api frontend 2>&1 | sed 's/^/  /' || true
 fi
 
 log "compose create (volumes + containers, not started)"

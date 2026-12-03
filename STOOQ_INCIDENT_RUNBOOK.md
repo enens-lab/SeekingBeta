@@ -50,6 +50,8 @@ If missing:
 
 ```bash
 aws s3 sync s3://seekingbeta-ml-artifacts-555336569511/artifacts/artifacts/ pythia_divination/artifacts/ --region us-west-2
+# EC2-era step: the Lightsail box runs no divination-api; with WORKER_RUNNER=local
+# the batch jobs pull artifacts from S3 into the worker's own volume themselves.
 docker compose up -d --build --force-recreate divination-api
 ```
 

@@ -26,7 +26,11 @@ cd "$ROOT_DIR"
 # Import ONLY the AWS credentials from .env. Sourcing the whole file clobbered the
 # S3_BUCKET the cron passes in (the .env S3_BUCKET is the ML-artifacts bucket), so
 # the first run tried to write backups into pythia-ml-artifacts and was denied.
-env_value() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- | tr -d '"' || true; }
+# KEY=value, export KEY=value, quoted values and CRLF line endings, as `source` sees them.
+env_value() {
+  grep -E "^(export[[:space:]]+)?$1=" .env | tail -1 | cut -d= -f2- | tr -d '\r' \
+    | sed -e "s/^[\"']//" -e "s/[\"']\$//" || true
+}
 if [ -f .env ]; then
   # Keys: the caller's pair only when BOTH are set, else both from .env (never a
   # key id from one place and a secret from another).
@@ -34,7 +38,9 @@ if [ -f .env ]; then
     for k in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
       v="$(env_value "$k")"; [ -n "$v" ] && export "$k=$v"
     done
-    unset AWS_SESSION_TOKEN   # long-term .env keys must not carry a stray session token
+    # Long-term .env keys: no stray session token, and no profile that the throwaway
+    # AWS_CONFIG_FILE below does not define.
+    unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
   fi
   # Region: the caller's wins. .env's AWS_REGION is the artifacts bucket's region,
   # while the backups bucket lives elsewhere (the cron line passes its region).

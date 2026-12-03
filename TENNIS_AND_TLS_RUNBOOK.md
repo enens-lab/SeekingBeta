@@ -140,6 +140,8 @@ The image side is already wired and waiting:
 # from EC2 (host has aws cli), with write-capable creds in the env:
 cd /home/ec2-user/seekingbeta
 aws s3 sync pythia_divination/artifacts/ s3://seekingbeta-ml-artifacts-555336569511/artifacts/artifacts/ --region us-west-2
+# (EC2-era steps below: the Lightsail box runs no divination-api; batch jobs on the
+# box pull artifacts from S3 into the worker's own volume themselves.)
 # then enable auto-download and recreate divination:
 echo 'AUTO_DOWNLOAD_ARTIFACTS=true' >> .env
 docker compose up -d --force-recreate divination-api

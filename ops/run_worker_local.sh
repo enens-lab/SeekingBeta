@@ -54,12 +54,13 @@ BUILD_LOG="${WORKER_BUILD_LOG:-$REPO/logs/worker_build.log}"
 BUILD_TIMEOUT="${WORKER_BUILD_TIMEOUT_SEC:-3600}"   # cold build: base image + torch/tensorflow wheels
 CMD_TIMEOUT="${WORKER_CMD_TIMEOUT_SEC:-3600}"
 # A container still running when we get the lock lost its shell (kill -9, dropped
-# SSH), so nothing enforces its ceiling any more. Let it run to the longest job
-# ceiling (options 10800 s + kill grace), then stop it.
+# SSH), so nothing enforces its ceiling any more. Let a job container run to the
+# longest job ceiling (options 10800 s + kill grace), a --cmd container to its own
+# ceiling, then stop it.
 ORPHAN_MAX="${WORKER_ORPHAN_MAX_SEC:-10860}"
 # What the image does NOT contain (.dockerignore, Dockerfile rm); edits there must
 # not mark the tag dirty. A train job rewrites tracked files under artifacts/, and
-# pythia_divination/.env.bak is tracked but never COPYed (**/.env.*).
+# .env files are never COPYed (**/.env, **/.env.*).
 NOT_IN_IMAGE=(':(exclude)pythia_divination/artifacts' ':(exclude)pythia_divination/data/sports'
               ':(exclude)pythia_divination/data/universe.csv' ':(exclude)pythia_divination/logs'
               ':(exclude,glob)pythia_divination/**/.env' ':(exclude,glob)pythia_divination/**/.env.*'
@@ -94,17 +95,21 @@ ensure_image() {
   log "building $IMAGE:$TAG (runpod/sports/Dockerfile, context = repo root; log: $BUILD_LOG)"
   mkdir -p "$(dirname "$BUILD_LOG")"
   # --force-rm: the legacy builder keeps a failed step's container otherwise.
-  if ! timeout --kill-after=60 "$BUILD_TIMEOUT" \
+  # --foreground keeps the CLI in the terminal's process group, so Ctrl-C cancels it.
+  if ! timeout --foreground --kill-after=60 "$BUILD_TIMEOUT" \
        docker build --force-rm -f runpod/sports/Dockerfile -t "$IMAGE:$TAG" . > "$BUILD_LOG" 2>&1; then
     tail -n 30 "$BUILD_LOG" >&2 || true
     log "image build FAILED (or passed its ${BUILD_TIMEOUT}s ceiling)"
     return 1
   fi
-  docker image ls "$IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "$IMAGE:$TAG" \
-    | xargs -r docker rmi >/dev/null 2>&1 || true
-  # Rebuilding a -dirty tag leaves the previous image untagged; the Dockerfile's
-  # LABEL limits this prune to worker images.
-  docker image prune -f --filter "label=seekingbeta.worker=1" >/dev/null 2>&1 || true
+  # Remove older tags, and the untagged image a -dirty rebuild leaves behind (the
+  # Dockerfile's LABEL scopes that to worker images). --no-prune keeps their
+  # untagged parents: with the containerd image store those parent records ARE the
+  # layer cache, and deleting them made every other build reinstall torch and
+  # tensorflow (~10 min). What stays behind is ~3 MB of code layer per build.
+  { docker image ls "$IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "$IMAGE:$TAG" || true
+    docker image ls -q --filter dangling=true --filter "label=seekingbeta.worker=1"
+  } | xargs -r docker rmi --no-prune >/dev/null 2>&1 || true
   log "built $IMAGE:$TAG"
 }
 
@@ -117,24 +122,27 @@ acquire_lock() {
 }
 
 running() { [ "$(docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = "true" ]; }
+stop_if_running() { if running "$1"; then docker stop -t "${2:-10}" "$1" >/dev/null 2>&1 || true; fi; }
 
-# Call with the lock held. Any container still running under one of our names lost
-# its shell, so no ceiling applies to it. Wait until it reaches ORPHAN_MAX seconds
-# of age, stop it if needed, then wait for its --rm removal (asynchronous after it
-# stops) so the fixed name is free again.
+# Call with the lock held, before anything else (a build next to an orphaned 10g
+# container is what the lock exists to prevent). Any container still running under
+# one of our names lost its shell, so no ceiling applies to it. Wait until it
+# reaches its ceiling in age, stop it if needed, then wait for its --rm removal
+# (asynchronous after it stops) so the fixed name is free again.
 clear_containers() {
-  local name started age left i
+  local name limit started age left i
   for name in "$NAME" "$NAME-cmd"; do
+    limit="$ORPHAN_MAX"; [ "$name" = "$NAME-cmd" ] && limit=$(( CMD_TIMEOUT + 60 ))
     if running "$name"; then
       started="$(docker container inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null || true)"
       age=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || date +%s) ))
-      left=$(( ORPHAN_MAX - age ))
+      left=$(( limit - age ))
       if [ "$left" -gt 0 ]; then
         log "container $name is still running without its shell (age ${age}s); waiting up to ${left}s"
         timeout "$left" docker wait "$name" >/dev/null 2>&1 || true
       fi
       if running "$name"; then
-        log "stopping orphaned container $name (age >= ${ORPHAN_MAX}s)"
+        log "stopping orphaned container $name (age >= ${limit}s)"
         docker stop -t 20 "$name" >/dev/null 2>&1 || true
       fi
     fi
@@ -168,14 +176,23 @@ case "${1:-}" in
     # Under the lock too: the options ingest runs right after the options job, the
     # moment the waiting stock sweep would otherwise start its 10g container.
     acquire_lock || exit 3
-    ensure_image
     clear_containers || exit 3
+    ensure_image
+    CNAME="$NAME-cmd"
     export DATABASE_URL="${WORKER_DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-pythia_secret}@postgres:5432/${POSTGRES_DB:-pythia}}"
-    # exec keeps fd 9 (the lock) open in timeout + docker run until the command
-    # ends; timeout exits 124 at the ceiling.
-    exec timeout --signal=TERM --kill-after=60 "$CMD_TIMEOUT" \
-      docker run --rm --init --name "$NAME-cmd" --network "$NETWORK" --memory 4g --memory-swap 4g --cpus "$CPUS" \
-      "${ENV_ARGS[@]}" -e DATABASE_URL -w /work/pythia_divination "$IMAGE:$TAG" "$@";;
+    # Background + wait, like a job: Ctrl-C, a cron kill or a dropped SSH reaches
+    # the trap, which stops the container. fd 9 (the lock) stays open in timeout +
+    # docker run, and in this script until the stop below.
+    trap 'stop_if_running "$CNAME" 20; log "signal: stopped $CNAME"; exit 143' INT TERM HUP
+    timeout --signal=TERM --kill-after=60 "$CMD_TIMEOUT" \
+      docker run --rm --init --name "$CNAME" --network "$NETWORK" --memory 4g --memory-swap 4g --cpus "$CPUS" \
+      "${ENV_ARGS[@]}" -e DATABASE_URL -w /work/pythia_divination "$IMAGE:$TAG" "$@" &
+    RC=0; wait $! || RC=$?
+    # The CLI can exit while the container runs on (kill-after path, a write error
+    # on the log): stop it while we still hold the lock.
+    stop_if_running "$CNAME"
+    [ "$RC" -eq 0 ] || log "--cmd exited rc=$RC (124/137 = hit the ${CMD_TIMEOUT}s ceiling)"
+    exit "$RC";;
   "")
     log "usage: ops/run_worker_local.sh '<job json>' | --cmd <command...> | --build"
     exit 2;;
@@ -196,16 +213,16 @@ if ! acquire_lock; then
   fail_json "worker busy: lock held for ${LOCK_WAIT}s"
   exit 3
 fi
-ensure_image || { fail_json "worker image build failed (see $BUILD_LOG)"; exit 1; }
 if ! clear_containers; then
   fail_json "worker busy: container name $NAME still taken"
   exit 3
 fi
+ensure_image || { fail_json "worker image build failed (see $BUILD_LOG)"; exit 1; }
 
 OUT="$(mktemp)"
 cleanup() { rm -f "$OUT"; }
 # docker stop first: nothing before it may fail.
-stop_container() { docker stop -t 20 "$NAME" >/dev/null 2>&1 || true; log "signal: stopped $NAME"; cleanup; exit 143; }
+stop_container() { stop_if_running "$NAME" 20; log "signal: stopped $NAME"; cleanup; exit 143; }
 trap cleanup EXIT
 trap stop_container INT TERM HUP
 
@@ -227,8 +244,10 @@ ELAPSED=$(( $(date +%s) - START ))
 TIMED_OUT=0
 if [ "$RC" -eq 124 ] || { [ "$RC" -eq 137 ] && [ "$ELAPSED" -ge "$JOB_TIMEOUT" ]; }; then
   TIMED_OUT=1; RC=124
-  docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
 fi
+# Whatever the rc: the CLI can exit while the container runs on (kill-after path,
+# a write error), and nothing would stop it once the lock is released.
+stop_if_running "$NAME"
 log "job type=$JTYPE finished rc=$RC in ${ELAPSED}s"
 
 RESULT="$(tail -n 1 "$OUT")"

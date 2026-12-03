@@ -32,7 +32,7 @@ stays small and the boards always reflect current data without an image rebuild.
 2. **Seed the bucket from EC2** (so the worker has inputs to pull):
    ```bash
    cd /home/ec2-user/seekingbeta
-   export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
+   set -a; . ./.env; set +a     # the box keys have read-write on the bucket (AWS_REGION=us-west-2)
    ops/upload_sports_data_to_s3.sh mlb        # start with MLB; later: no arg = all sports
    ```
 

@@ -10,9 +10,9 @@ set -euo pipefail
 #     scripts/download_artifacts.sh)
 # This script (run ON the EC2 box, where the data is produced) syncs both up.
 #
-# Needs WRITE creds to the bucket — the `pythia-artifact-uploader` user, NOT the
-# read-only app user (see ops/README-iam-artifacts.md). Export them for this shell:
-#   export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1
+# Needs WRITE creds to the bucket. Since 2026-12-03 the box's own .env keys (IAM
+# user seekingbeta-box) have read-write on the artifacts bucket, so on the box:
+#   set -a; . ./.env; set +a       # S3_BUCKET, AWS_REGION=us-west-2, keys
 #
 # Usage:
 #   ops/upload_sports_data_to_s3.sh                 # all sports + artifacts

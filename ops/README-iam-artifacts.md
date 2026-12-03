@@ -1,5 +1,11 @@
 # IAM: granting write access to the ML-artifacts bucket
 
+> **Since 2026-12-03 (AWS account 555336569511):** the bucket is `seekingbeta-ml-artifacts-555336569511`
+> (us-west-2) and the box's IAM user `seekingbeta-box` already has read-write on it,
+> so nothing below is needed for production. The rest of this page describes the
+> old account (874119032317, bucket `pythia-ml-artifacts`); the policy template now
+> names the new bucket.
+
 The app credentials (`pythia-app`) are **read-only** on `s3:::pythia-ml-artifacts`
 (`s3:PutObject` denied), which is why the sports artifacts could never be
 uploaded and the S3 auto-download path stayed empty. `iam-artifact-uploader-policy.json`

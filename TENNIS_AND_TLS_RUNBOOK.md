@@ -115,7 +115,7 @@ If those files are missing, the export step fails and boards go empty/stale.
   bind-mounted into the container (`docker-compose.yml`:
   `./pythia_divination/artifacts:/app/artifacts`). This **survives container
   rebuilds/recreates** — it does NOT survive a host/EBS loss.
-- **Intended durable store:** S3 bucket `pythia-ml-artifacts`, auto-pulled on
+- **Intended durable store:** S3 bucket `$S3_BUCKET` (since 2026-12-03 `seekingbeta-ml-artifacts-555336569511`, us-west-2; was `pythia-ml-artifacts`), auto-pulled on
   container start by `scripts/download_artifacts.sh` when
   `AUTO_DOWNLOAD_ARTIFACTS=true`.
 - **Interim backup:** a tarball on the host at
@@ -139,7 +139,7 @@ The image side is already wired and waiting:
 ```bash
 # from EC2 (host has aws cli), with write-capable creds in the env:
 cd /home/ec2-user/seekingbeta
-aws s3 sync pythia_divination/artifacts/ s3://pythia-ml-artifacts/artifacts/artifacts/ --region us-east-1
+aws s3 sync pythia_divination/artifacts/ s3://seekingbeta-ml-artifacts-555336569511/artifacts/artifacts/ --region us-west-2
 # then enable auto-download and recreate divination:
 echo 'AUTO_DOWNLOAD_ARTIFACTS=true' >> .env
 docker compose up -d --force-recreate divination-api

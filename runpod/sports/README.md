@@ -13,7 +13,7 @@ EC2 cron (refresh_sports_runpod.sh)                 RunPod worker (handler.py)
   rebuild prophecy + nginx reload
 ```
 
-**Data exchange = the `pythia-ml-artifacts` S3 bucket** (your existing convention):
+**Data exchange = the `$S3_BUCKET` S3 bucket** (since 2026-12-03 `seekingbeta-ml-artifacts-555336569511` in us-west-2; was `pythia-ml-artifacts`):
 - inputs (gitignored on EC2): normalized data `s3://…/sports-data/<sport>/`, model
   artifacts `s3://…/artifacts/artifacts/`
 - outputs: board JSON `s3://…/frontend-boards/<file>.json`
@@ -27,7 +27,7 @@ stays small and the boards always reflect current data without an image rebuild.
 
 1. **Worker AWS creds** — the read-write S3 user from `ops/iam-artifact-uploader-policy.json`
    (`pythia-artifact-uploader`). The worker needs `s3:GetObject` + `s3:PutObject` on
-   `pythia-ml-artifacts/*`. (If not created yet, see `ops/README-iam-artifacts.md`.)
+   `seekingbeta-ml-artifacts-555336569511/*`. (If not created yet, see `ops/README-iam-artifacts.md`.)
 
 2. **Seed the bucket from EC2** (so the worker has inputs to pull):
    ```bash
@@ -70,14 +70,14 @@ stays small and the boards always reflect current data without an image rebuild.
      across runs (faster cold starts).
    - **Environment variables** on the endpoint:
      ```
-     S3_BUCKET=pythia-ml-artifacts
-     AWS_REGION=us-east-1
+     S3_BUCKET=seekingbeta-ml-artifacts-555336569511
+     AWS_REGION=us-west-2
      AWS_ACCESS_KEY_ID=<uploader key>
      AWS_SECRET_ACCESS_KEY=<uploader secret>
      # optional overrides (defaults shown):
      # SPORTS_DATA_S3_PREFIX=sports-data
      # BOARDS_S3_PREFIX=frontend-boards
-     # ARTIFACTS_S3_URI=s3://pythia-ml-artifacts/artifacts/artifacts/
+     # ARTIFACTS_S3_URI=s3://seekingbeta-ml-artifacts-555336569511/artifacts/artifacts/
      # SPORTS_EXPORT_TIMEOUT_SEC=1800
      ```
 
@@ -156,7 +156,7 @@ Output: `frontend-boards/stock_predictions_latest.json` (schema in
 bars come from Yahoo (`DATA_SOURCE=yahoo`); add `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY`
 + `DATA_SOURCE=alpaca` to the endpoint env to reproduce the box's old feed exactly.
 
-Cron on the box (weekdays after the close, apart from the 21:30 options archive):
+Cron on the box (weekdays after the close; the options archive follows at 22:30):
 ```
 15 22 * * 1-5 cd /home/ec2-user/seekingbeta && ops/refresh_stock_predictions_runpod.sh >> logs/refresh_stock_predictions.log 2>&1
 ```
@@ -171,14 +171,22 @@ sync/validate/install steps, and only the "submit + poll" step changes
 (`ops/lib_worker.sh` -> `ops/run_worker_local.sh` -> `run_local.py` -> `handler.handler`).
 
 - The image is built on the box on first use and rebuilt when `pythia_divination/` or
-  `runpod/sports/` changes (tag = their git tree hashes). `ops/run_worker_local.sh --build`
-  builds it ahead of time; the build log is `logs/worker_build.log`.
+  `runpod/sports/` changes (tag = their git tree hashes, `-dirty` with local edits).
+  `ops/run_worker_local.sh --build` builds it ahead of time; the build log is
+  `logs/worker_build.log`.
 - Hard memory cap `WORKER_MEMORY` (default `10g`, no swap) and `WORKER_CPUS` (default 3):
   a runaway export is OOM-killed in its own cgroup and the site stays up.
-- One job at a time (flock + a fixed container name); S3 inputs persist in the docker
-  volumes `seekingbeta_worker_sports_data` and `seekingbeta_worker_artifacts`.
+- One job at a time: build, job and `--cmd` share one flock, and a container left behind
+  by a killed shell is waited out (to the longest ceiling) and stopped by the next job.
+  S3 inputs persist in the docker volumes `seekingbeta_worker_sports_data` and
+  `seekingbeta_worker_artifacts`.
+- Time ceilings per job type (health 600 s, stock_predictions 2700 s, options_archive
+  10800 s, train and sports 7200 s; `WORKER_TIMEOUT_SEC` overrides), 3600 s for builds
+  and `--cmd`. Containers run with `--init`, so the ceiling's TERM actually stops the job.
+- Exit codes: 0 handler returned (read `ok`), 1 raised or build failed, 2 bad input,
+  3 busy, 124 hit its ceiling, 137 OOM-killed.
 - Smoke test: `ops/run_worker_local.sh '{"input":{"type":"health"}}'` prints the handler's
   JSON (with `build`) as the last stdout line.
 - The options ingest runs in the worker image on the compose network
-  (`ops/run_worker_local.sh --cmd python scripts/ingest_options_archive.py`), so the box
-  needs no divination image.
+  (`ops/run_worker_local.sh --cmd python scripts/ingest_options_archive.py <trade_date>`,
+  with the date the job reported), so the box needs no divination image.

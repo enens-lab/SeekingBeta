@@ -1,5 +1,12 @@
 # Moving seekingbeta.ai from EC2 (m7i-flex.large, ~$74/mo) to Lightsail ($12/mo)
 
+> **Update 2026-12-03:** production moved again, to AWS account 555336569511: Lightsail
+> `seekingbeta` in us-west-2 on a 16 GB plan (static IP 32.187.162.203), artifacts bucket
+> `seekingbeta-ml-artifacts-555336569511` (us-west-2), backups `seekingbeta-backups-prod-555336569511`
+> (us-east-2, KMS) replicating to `seekingbeta-backups-dr-555336569511` (us-east-1). Batch jobs run
+> on the box (`WORKER_RUNNER=local`, see `runpod/sports/README.md`) instead of RunPod, and the
+> options archive cron is now `30 22 * * 1-5`. Same state-bundle procedure as below.
+
 Status: **ready to execute**. The web box no longer needs a model server: since
 2026-09-19 stock predictions are a daily RunPod batch (`runpod/sports/handler.py`
 `stock_predictions`) that prophecy-api serves from a file, the live sports slates

@@ -8,7 +8,7 @@
         "s3:ListBucket",
         "s3:ListBucketMultipartUploads"
       ],
-      "Resource": "arn:aws:s3:::pythia-ml-artifacts"
+      "Resource": "arn:aws:s3:::seekingbeta-ml-artifacts-555336569511"
     },
     {
       "Sid": "ReadWritePythiaObjects",
@@ -20,10 +20,10 @@
         "s3:ListMultipartUploadParts"
       ],
       "Resource": [
-        "arn:aws:s3:::pythia-ml-artifacts/artifacts/*",
-        "arn:aws:s3:::pythia-ml-artifacts/sports-data/*",
-        "arn:aws:s3:::pythia-ml-artifacts/frontend-boards/*",
-        "arn:aws:s3:::pythia-ml-artifacts/options_archive/*"
+        "arn:aws:s3:::seekingbeta-ml-artifacts-555336569511/artifacts/*",
+        "arn:aws:s3:::seekingbeta-ml-artifacts-555336569511/sports-data/*",
+        "arn:aws:s3:::seekingbeta-ml-artifacts-555336569511/frontend-boards/*",
+        "arn:aws:s3:::seekingbeta-ml-artifacts-555336569511/options_archive/*"
       ]
     }
   ]

@@ -34,6 +34,12 @@ echo "[runpod-train] $(date -u +%FT%TZ) submitting: $BODY"
 worker_job runpod-train "$BODY" "$POLL_MAX"
 [ "$WORKER_STATUS" = "COMPLETED" ] || { echo "[runpod-train] job ${WORKER_STATUS:-not completed}: ${WORKER_STATUS_JSON:0:3000}"; exit 1; }
 printf '%s' "$WORKER_STATUS_JSON" | python3 -m json.tool 2>/dev/null | tail -30 || true
+# The handler returns normally (COMPLETED) for handled failures too: sync failed,
+# models.train failed, no artifacts produced, upload failed. Check "ok".
+if ! printf '%s' "$WORKER_STATUS_JSON" | python3 -c 'import json,sys; sys.exit(0 if (json.load(sys.stdin).get("output") or {}).get("ok") is True else 1)' 2>/dev/null; then
+  echo "[runpod-train] training reported ok=false; not pulling artifacts"
+  exit 1
+fi
 
 echo "[runpod-train] pull retrained artifacts -> box (pythia_divination/artifacts)"
 # --exact-timestamps is REQUIRED: `aws s3 sync` (S3->local) ignores same-sized files

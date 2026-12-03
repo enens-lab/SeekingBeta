@@ -20,7 +20,8 @@ set -euo pipefail
 # A refused file leaves the previous one in place (prophecy keeps serving it
 # until STOCK_PREDICTIONS_MAX_AGE_HOURS, then answers 503 honestly).
 #
-# Cron (weekdays after the close; the options archive runs 21:30, keep them apart):
+# Cron (weekdays after the close; the options archive runs 22:30 and, with
+# WORKER_RUNNER=local, waits for this job on the worker lock):
 #   15 22 * * 1-5 cd /home/ec2-user/seekingbeta && ops/refresh_stock_predictions_runpod.sh >> logs/refresh_stock_predictions.log 2>&1
 #
 # Requires in $REPO/.env: S3_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION,

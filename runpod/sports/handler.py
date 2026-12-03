@@ -49,7 +49,7 @@ import runpod
 # Bump on every worker-affecting change: the RunPod GitHub build is invisible from
 # the box, so ops polls {"type":"health"} until "build" reports the expected tag
 # before trusting a re-export to carry new code.
-HANDLER_BUILD = "2026-12-03.2"
+HANDLER_BUILD = "2026-12-03.3"
 
 REPO = Path(os.getenv("PYTHIA_REPO", "/work"))
 DIV = REPO / "pythia_divination"
@@ -385,8 +385,8 @@ def _train(payload):
     the prefix the box auto-pulls via AUTO_DOWNLOAD_ARTIFACTS on the next divination start."""
     # Pull the current artifacts first. A warm RunPod worker, and the persistent
     # artifacts volume of the local runner (ops/run_worker_local.sh), may hold copies
-    # older than S3; the upload below syncs the WHOLE directory, so without this a
-    # stale file whose size differs would overwrite a newer one in S3.
+    # older than S3. This pull also gives every S3-backed file an mtime before
+    # `started`, so the files this run writes are exactly the fresh ones uploaded.
     try:
         _sync_artifacts()
     except Exception as exc:  # noqa: BLE001
@@ -423,7 +423,12 @@ def _train(payload):
     fresh = [p for p in art.rglob("*") if p.is_file() and p.stat().st_mtime >= started] if art.exists() else []
     if not fresh:
         return {"ok": False, "exit_code": 0, "error": "no artifacts produced", "log_tail": log[-2000:]}
-    rc2, _ = _run(["aws", "s3", "sync", str(art) + "/", ARTIFACTS_S3_URI,
+    # Upload exactly the files this run wrote. A whole-directory sync would also
+    # republish leftovers in the persistent volume, including keys deleted from S3.
+    includes = []
+    for p in fresh:
+        includes += ["--include", p.relative_to(art).as_posix()]
+    rc2, _ = _run(["aws", "s3", "sync", str(art) + "/", ARTIFACTS_S3_URI, "--exclude", "*", *includes,
                    "--region", AWS_REGION, "--only-show-errors"], REPO, SYNC_TIMEOUT_SEC)
     if rc2 != 0:
         return {"ok": False, "exit_code": 0, "error": f"artifact upload rc={rc2}", "log_tail": log[-1500:]}

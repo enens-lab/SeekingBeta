@@ -49,7 +49,7 @@ ls -la pythia_divination/artifacts/lstm_jackpot/classifier
 If missing:
 
 ```bash
-aws s3 sync s3://pythia-ml-artifacts/artifacts/artifacts/ pythia_divination/artifacts/ --region us-east-1
+aws s3 sync s3://seekingbeta-ml-artifacts-555336569511/artifacts/artifacts/ pythia_divination/artifacts/ --region us-west-2
 docker compose up -d --build --force-recreate divination-api
 ```
 

@@ -42,4 +42,8 @@ COPY runpod/sports/handler.py /work/handler.py
 # Same image, no RunPod: ops/run_worker_local.sh runs one job via run_local.py on the box.
 COPY runpod/sports/run_local.py /work/run_local.py
 
+# Last, so it never invalidates the cached dependency layers. ops/run_worker_local.sh
+# prunes untagged images with this label after a rebuild.
+LABEL seekingbeta.worker="1"
+
 CMD ["python", "-u", "/work/handler.py"]

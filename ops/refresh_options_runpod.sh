@@ -41,6 +41,17 @@ echo "[runpod-options] $(date -u +%FT%TZ) submitting options_archive (tickers=$T
 worker_job runpod-options "$BODY" "$POLL_MAX"
 [ "$WORKER_STATUS" = "COMPLETED" ] || { echo "[runpod-options] job ${WORKER_STATUS:-not completed}: ${WORKER_STATUS_JSON:0:3000}"; exit 1; }
 printf '%s' "$WORKER_STATUS_JSON" | python3 -m json.tool 2>/dev/null | tail -25 || true
+# The handler stamps the parquet with the UTC date at job start. Ingest THAT date:
+# the ingest may wait for the worker lock and start after midnight UTC. No parquet
+# is written when ok is false, so stop there.
+read -r JOB_OK TRADE_DATE < <(printf '%s' "$WORKER_STATUS_JSON" | python3 -c '
+import json, sys
+o = json.load(sys.stdin).get("output") or {}
+print("1" if o.get("ok") is True else "0", o.get("trade_date") or "-")' 2>/dev/null || echo "0 -")
+if [ "$JOB_OK" != "1" ] || [ "$TRADE_DATE" = "-" ]; then
+  echo "[runpod-options] job finished without a parquet (ok=false or no trade_date); skipping the ingest"
+  exit 1
+fi
 
 # Run the ingest in a one-off divination container with the HOST repo mounted, so it
 # uses the current scripts/ (not the baked image, which predates this script) while
@@ -49,11 +60,11 @@ printf '%s' "$WORKER_STATUS_JSON" | python3 -m json.tool 2>/dev/null | tail -25 
 if [ "${WORKER_RUNNER:-runpod}" = "local" ]; then
   # The web box has no divination image any more; the worker image carries the same
   # divination code + deps, and --cmd joins it to the compose network with DATABASE_URL.
-  echo "[runpod-options] ingest parquet -> Postgres (worker image on the compose network)"
-  "$REPO/ops/run_worker_local.sh" --cmd python scripts/ingest_options_archive.py
+  echo "[runpod-options] ingest dt=$TRADE_DATE parquet -> Postgres (worker image on the compose network)"
+  "$REPO/ops/run_worker_local.sh" --cmd python scripts/ingest_options_archive.py "$TRADE_DATE"
 else
-  echo "[runpod-options] ingest parquet -> Postgres (one-off divination container, host repo mounted)"
+  echo "[runpod-options] ingest dt=$TRADE_DATE parquet -> Postgres (one-off divination container, host repo mounted)"
   $DC run --rm -T -v "$REPO":/work -w /work/pythia_divination divination-api \
-    python scripts/ingest_options_archive.py
+    python scripts/ingest_options_archive.py "$TRADE_DATE"
 fi
 echo "[runpod-options] $(date -u +%FT%TZ) done"

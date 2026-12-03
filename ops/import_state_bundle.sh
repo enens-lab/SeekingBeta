@@ -11,7 +11,7 @@ set -euo pipefail
 # the crontab and the small home dirs, then starts postgres, prophecy-api and
 # frontend (no divination: stock predictions are the daily RunPod sweep, served
 # from a file). Nothing is built when the bundle carries images.
-# Refuses to overwrite a volume that already has data unless FORCE=1.
+# Refuses to overwrite a volume that existed before this run and has data unless FORCE=1.
 # ==============================================================================
 BUNDLE="${1:?path to seekingbeta-state-<ts>.tgz}"
 HOME_DIR="$(getent passwd "$(id -un)" | cut -d: -f6)"
@@ -72,6 +72,17 @@ docker pull -q alpine >/dev/null 2>&1 || true
 # Let compose create the named volumes (with its labels) BEFORE restoring into
 # them: a volume created by hand makes `up` complain it "was not created by
 # Docker Compose". --no-start creates containers + volumes without running them.
+# Remember which volumes existed BEFORE this run. `up --no-start` creates the
+# containers, and Docker copies the image's content into an empty named volume
+# on creation (prophecy-api's /app/data ships a stub pythia.db), so a volume this
+# run just created is never "empty" by the time we restore. Only volumes that
+# existed before are protected by the FORCE=1 guard (2026-12-03: the guard
+# skipped the real user DB and the stub was served until it was restored by hand).
+PREEXISTING=" "
+for vol in postgres_data prophecy_data; do
+  docker volume inspect "${PROJECT}_${vol}" >/dev/null 2>&1 && PREEXISTING="$PREEXISTING${vol} "
+done
+
 log "compose create (volumes + containers, not started)"
 $DC up --no-start --no-build postgres prophecy-api frontend 2>&1 | grep -vE '^\s*$' | sed 's/^/  /' || true
 
@@ -80,7 +91,8 @@ for vol in postgres_data prophecy_data; do
   src="$B/volumes/${vol}.tgz"; [ -f "$src" ] || { log "  no $vol in bundle; skipping"; continue; }
   name="${PROJECT}_${vol}"
   docker volume inspect "$name" >/dev/null 2>&1 || docker volume create "$name" >/dev/null
-  if [ "${FORCE:-0}" != "1" ] && [ -n "$(docker run --rm -v "$name":/data alpine sh -c 'ls -A /data' 2>/dev/null)" ]; then
+  if [ "${FORCE:-0}" != "1" ] && [[ "$PREEXISTING" == *" ${vol} "* ]] \
+     && [ -n "$(docker run --rm -v "$name":/data alpine sh -c 'ls -A /data' 2>/dev/null)" ]; then
     log "  $name already has data; FORCE=1 to overwrite"; continue
   fi
   docker run --rm -v "$name":/data -v "$(dirname "$src")":/in:ro alpine sh -c "find /data -mindepth 1 -delete; tar xzf /in/${vol}.tgz -C /data"

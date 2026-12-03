@@ -148,7 +148,7 @@ def export_day_to_s3(trade_date) -> str | None:
         with tempfile.TemporaryDirectory() as tmp:
             local = Path(tmp) / f"options_features_{trade_date}.parquet"
             df.to_parquet(local, index=False)
-            region = os.getenv("AWS_REGION", "us-east-1")
+            region = os.getenv("AWS_REGION", "us-west-2")
             subprocess.run(
                 ["aws", "s3", "cp", str(local), s3_uri, "--region", region],
                 check=True, capture_output=True, text=True,

@@ -37,8 +37,8 @@ cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
 . "$REPO/ops/lib_worker.sh"
 
-BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
-REGION="${AWS_REGION:-us-east-1}"
+BUCKET="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
+REGION="${AWS_REGION:-us-west-2}"
 BOARDS_PREFIX="${BOARDS_S3_PREFIX:-frontend-boards}"
 FILE_NAME="stock_predictions_latest.json"
 [ -n "${STOCK_SWEEP_LIMIT:-}" ] && FILE_NAME="stock_predictions_smoke.json"

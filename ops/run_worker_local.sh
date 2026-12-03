@@ -10,13 +10,19 @@ set -euo pipefail
 # syncs, validates and installs them exactly as before. ops/lib_worker.sh calls
 # this when .env has WORKER_RUNNER=local.
 #
-#   * image: built here on first use and whenever pythia_divination/ or
-#     runpod/sports/ changes (tag = their git tree hashes); older tags are removed.
+#   * one thing at a time: build, prune, job and --cmd all run under one flock
+#     ($WORKER_LOCK), plus a fixed container name, so a container orphaned by a
+#     killed shell still blocks the next job and two containers never stack up.
+#   * image: built here on first use and whenever what the image COPYs changes
+#     (tag = git tree hashes of pythia_divination/ and runpod/sports/ + the
+#     .dockerignore blob; "-dirty" when those paths have local edits); older tags
+#     are removed.
 #   * memory: hard cap WORKER_MEMORY (default 10g, no swap), so a runaway export
 #     is OOM-killed inside its own cgroup and never takes the web stack down (the
 #     2026-06-20 outage). WORKER_CPUS (default 3 of 4) keeps the site responsive.
-#   * one job at a time: flock on $WORKER_LOCK plus a fixed container name, so a
-#     container orphaned by a killed shell still blocks the next job.
+#   * time: each job type has a ceiling (WORKER_TIMEOUT_SEC overrides), standing
+#     in for the RunPod endpoint's execution timeout, so a wedged job cannot hold
+#     the lock and starve the next cron jobs.
 #   * S3 inputs persist in two docker volumes, like a warm RunPod worker, so each
 #     job only pulls what changed.
 #
@@ -27,8 +33,9 @@ set -euo pipefail
 #       any command in /work/pythia_divination, on the compose network, with DATABASE_URL
 #   ops/run_worker_local.sh --build
 #       build the image only
-# Exit: 0 = job ran (read "ok" in the JSON), 1 = handler raised, 2 = bad input,
-#       3 = another job still running, 137 = OOM-killed at the memory cap.
+# Exit: 0 = job ran (read "ok" in the JSON), 1 = handler raised or build failed,
+#       2 = bad input, 3 = another job still running, 124 = hit its time ceiling,
+#       137 = OOM-killed at the memory cap.
 # ==============================================================================
 REPO="${SEEKINGBETA_REPO:-/home/ec2-user/seekingbeta}"
 cd "$REPO"
@@ -42,18 +49,28 @@ LOCK="${WORKER_LOCK:-/tmp/seekingbeta-worker.lock}"
 LOCK_WAIT="${WORKER_LOCK_WAIT_SEC:-10800}"   # 3 h: the full options sweep takes ~2 h
 NETWORK="${WORKER_NETWORK:-pythia-network}"  # docker-compose.yml networks.default.name
 BUILD_LOG="${WORKER_BUILD_LOG:-$REPO/logs/worker_build.log}"
+# What the image does NOT contain (.dockerignore); edits there must not force a rebuild.
+# A train job rewrites tracked files under pythia_divination/artifacts on the host.
+NOT_IN_IMAGE=(':(exclude)pythia_divination/artifacts' ':(exclude)pythia_divination/data/sports'
+              ':(exclude)pythia_divination/data/universe.csv' ':(exclude)pythia_divination/logs')
 
 log() { echo "[worker-local] $(date -u +%FT%TZ) $*" >&2; }
 fail_json() { python3 -c 'import json,sys; print(json.dumps({"ok": False, "error": sys.argv[1]}))' "$1"; }
 
 image_tag() {
   local tag
-  tag="$(git rev-parse --short=10 HEAD:pythia_divination)-$(git rev-parse --short=10 HEAD:runpod/sports)"
-  # Local edits under the build inputs: always rebuild (the layer cache keeps it quick).
-  git diff --quiet HEAD -- pythia_divination runpod/sports .dockerignore || tag="$tag-dirty"
+  tag="$(git rev-parse --short=10 HEAD:pythia_divination)-$(git rev-parse --short=10 HEAD:runpod/sports)-$(git rev-parse --short=6 HEAD:.dockerignore)"
+  # Tracked edits, staged files and new untracked files that would be COPYed:
+  # always rebuild (the layer cache keeps it quick).
+  if [ -n "$(git status --porcelain --untracked-files=all -- pythia_divination runpod/sports .dockerignore "${NOT_IN_IMAGE[@]}" | head -n 1)" ]; then
+    tag="$tag-dirty"
+  fi
   echo "$tag"
 }
 
+# Call with the lock held: a build while a job runs would stack an uncapped
+# docker build on top of a 10g container, and the prune must not remove a tag
+# that a waiting invocation already resolved.
 ensure_image() {
   TAG="$(image_tag)"
   if [[ "$TAG" != *-dirty ]] && docker image inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
@@ -71,25 +88,60 @@ ensure_image() {
   log "built $IMAGE:$TAG"
 }
 
+acquire_lock() {
+  exec 9>"$LOCK"
+  if ! flock -w "$LOCK_WAIT" 9; then
+    log "another worker job still holds $LOCK after ${LOCK_WAIT}s"
+    return 1
+  fi
+}
+
+# A container orphaned by a killed shell keeps running without the lock. Wait it
+# out, then wait for its --rm removal (asynchronous after it stops) so the fixed
+# name is free again.
+clear_container() {
+  local name="$1"
+  if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" = "true" ]; then
+    log "container $name is still running (orphaned by a killed shell?); waiting up to ${LOCK_WAIT}s"
+    timeout "$LOCK_WAIT" docker wait "$name" >/dev/null 2>&1 || true
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" = "true" ]; then
+      return 1
+    fi
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 30); do
+    docker inspect "$name" >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  log "container name $name still taken after 30s"
+  return 1
+}
+
 # Values come from the exported environment (.env above), so no secret ever sits on
 # a docker command line where `ps` would show it.
-export AWS_REGION="${AWS_REGION:-us-east-1}" AWS_DEFAULT_REGION="${AWS_REGION:-us-east-1}"
-export S3_BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
+export AWS_REGION="${AWS_REGION:-us-west-2}" AWS_DEFAULT_REGION="${AWS_REGION:-us-west-2}"
+export S3_BUCKET="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
 ENV_ARGS=(-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION -e AWS_DEFAULT_REGION -e S3_BUCKET)
 # Extra worker knobs to pass through (space-separated names, e.g. "SPORTS_EXPORT_TIMEOUT_SEC MLB_UPCOMING_BOARD_DAYS").
 for v in ${WORKER_PASS_ENV:-}; do ENV_ARGS+=(-e "$v"); done
 
 case "${1:-}" in
   --build)
+    acquire_lock || exit 3
     ensure_image
     exit 0;;
   --cmd)
     shift
     [ "$#" -gt 0 ] || { log "--cmd needs a command"; exit 2; }
+    # Under the lock too: the options ingest runs right after the options job, the
+    # moment the waiting stock sweep would otherwise start its 10g container.
+    acquire_lock || exit 3
     ensure_image
+    clear_container "$NAME-cmd" || exit 3
     export DATABASE_URL="${WORKER_DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-pythia_secret}@postgres:5432/${POSTGRES_DB:-pythia}}"
-    docker rm -f "$NAME-cmd" >/dev/null 2>&1 || true
-    exec docker run --rm --name "$NAME-cmd" --network "$NETWORK" --memory 4g --memory-swap 4g \
+    # exec keeps fd 9 (the lock) open in docker run until the command ends.
+    exec docker run --rm --name "$NAME-cmd" --network "$NETWORK" --memory 4g --memory-swap 4g --cpus "$CPUS" \
       "${ENV_ARGS[@]}" -e DATABASE_URL -w /work/pythia_divination "$IMAGE:$TAG" "$@";;
   "")
     log "usage: ops/run_worker_local.sh '<job json>' | --cmd <command...> | --build"
@@ -97,22 +149,25 @@ case "${1:-}" in
 esac
 
 BODY="$1"
-ensure_image || { fail_json "worker image build failed (see $BUILD_LOG)"; exit 1; }
+JTYPE="$(printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("input", d) or {}).get("type", "sports_export"))' 2>/dev/null || echo '?')"
+case "$JTYPE" in
+  health)            DEFAULT_TIMEOUT=600;;
+  stock_predictions) DEFAULT_TIMEOUT=2700;;    # sweep deadline 1500s + handler backstop 1700s + syncs
+  options_archive)   DEFAULT_TIMEOUT=10800;;   # full universe, throttled: ~1.5-2 h
+  train)             DEFAULT_TIMEOUT=7200;;    # TRAIN_TIMEOUT_SEC 3600 + data fetch + syncs
+  *)                 DEFAULT_TIMEOUT=7200;;    # sports_export: up to 7 sports in sequence
+esac
+JOB_TIMEOUT="${WORKER_TIMEOUT_SEC:-$DEFAULT_TIMEOUT}"
 
-exec 9>"$LOCK"
-if ! flock -w "$LOCK_WAIT" 9; then
-  log "another worker job still holds $LOCK after ${LOCK_WAIT}s"
+if ! acquire_lock; then
   fail_json "worker busy: lock held for ${LOCK_WAIT}s"
   exit 3
 fi
-if [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" = "true" ]; then
-  log "container $NAME is still running (orphaned by a killed shell?); waiting up to ${LOCK_WAIT}s"
-  if ! timeout "$LOCK_WAIT" docker wait "$NAME" >/dev/null 2>&1; then
-    fail_json "worker busy: container $NAME still running"
-    exit 3
-  fi
+ensure_image || { fail_json "worker image build failed (see $BUILD_LOG)"; exit 1; }
+if ! clear_container "$NAME"; then
+  fail_json "worker busy: container $NAME still running"
+  exit 3
 fi
-docker rm -f "$NAME" >/dev/null 2>&1 || true
 
 OUT="$(mktemp)"
 cleanup() { rm -f "$OUT"; }
@@ -120,22 +175,31 @@ stop_container() { log "signal: stopping $NAME"; docker stop -t 20 "$NAME" >/dev
 trap cleanup EXIT
 trap stop_container INT TERM HUP
 
-JTYPE="$(printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("input", d) or {}).get("type", "sports_export"))' 2>/dev/null || echo '?')"
-log "job type=$JTYPE image=$IMAGE:$TAG memory=$MEM cpus=$CPUS"
+log "job type=$JTYPE image=$IMAGE:$TAG memory=$MEM cpus=$CPUS timeout=${JOB_TIMEOUT}s"
 START=$(date +%s)
 # Background + wait, so a TERM to this script (cron timeout, killed SSH) reaches the
-# trap and stops the container instead of orphaning it.
-docker run --rm --name "$NAME" \
+# trap and stops the container instead of orphaning it. `timeout` TERMs docker run
+# at the ceiling; docker proxies that to the job (sig-proxy, non-TTY), and the
+# explicit stop below catches a job that ignores it.
+timeout --signal=TERM --kill-after=60 "$JOB_TIMEOUT" docker run --rm --name "$NAME" \
   --memory "$MEM" --memory-swap "$MEM" --cpus "$CPUS" --shm-size 1g \
   "${ENV_ARGS[@]}" \
   -v seekingbeta_worker_sports_data:/work/pythia_divination/data/sports \
   -v seekingbeta_worker_artifacts:/work/pythia_divination/artifacts \
   "$IMAGE:$TAG" python -u /work/run_local.py "$BODY" > "$OUT" &
 RC=0; wait $! || RC=$?
-log "job type=$JTYPE finished rc=$RC in $(( $(date +%s) - START ))s"
+ELAPSED=$(( $(date +%s) - START ))
+TIMED_OUT=0
+if [ "$RC" -eq 124 ] || { [ "$RC" -eq 137 ] && [ "$ELAPSED" -ge "$JOB_TIMEOUT" ]; }; then
+  TIMED_OUT=1; RC=124
+  docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
+fi
+log "job type=$JTYPE finished rc=$RC in ${ELAPSED}s"
 
 RESULT="$(tail -n 1 "$OUT")"
-if [ -z "$RESULT" ]; then
+if [ "$TIMED_OUT" -eq 1 ]; then
+  RESULT="$(fail_json "worker hit its ${JOB_TIMEOUT}s ceiling and was stopped")"
+elif [ -z "$RESULT" ]; then
   if [ "$RC" -eq 137 ]; then
     RESULT="$(fail_json "worker OOM-killed at the ${MEM} memory cap")"
   else

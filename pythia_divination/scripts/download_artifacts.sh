@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-BUCKET_NAME="${S3_BUCKET:-pythia-ml-artifacts}"
+BUCKET_NAME="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-/app/artifacts}"
-AWS_REGION="${AWS_REGION:-us-east-1}"
+AWS_REGION="${AWS_REGION:-us-west-2}"
 AUTO_DOWNLOAD_ARTIFACTS="${AUTO_DOWNLOAD_ARTIFACTS:-false}"
 STRICT_ARTIFACT_DOWNLOAD="${STRICT_ARTIFACT_DOWNLOAD:-false}"
 

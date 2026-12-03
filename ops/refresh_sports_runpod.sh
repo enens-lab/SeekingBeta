@@ -30,8 +30,8 @@ cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
 . "$REPO/ops/lib_worker.sh"
 
-BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
-REGION="${AWS_REGION:-us-east-1}"
+BUCKET="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
+REGION="${AWS_REGION:-us-west-2}"
 BOARDS_PREFIX="${BOARDS_S3_PREFIX:-frontend-boards}"
 SPORTS_JSON="${1:-[\"mlb\"]}"
 POLL_MAX="${RUNPOD_POLL_MAX:-120}"   # 120 * 30s = 60 min ceiling (RunPod only)

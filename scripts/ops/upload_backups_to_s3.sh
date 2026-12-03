@@ -27,7 +27,10 @@ cd "$ROOT_DIR"
 # S3_BUCKET the cron passes in (the .env S3_BUCKET is the ML-artifacts bucket), so
 # the first run tried to write backups into pythia-ml-artifacts and was denied.
 if [ -f .env ]; then
+  # A value the caller already set wins: .env's AWS_REGION is the artifacts bucket's
+  # region, while the backups bucket lives elsewhere (the cron line passes its region).
   for k in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION; do
+    [ -n "${!k:-}" ] && continue
     v="$(grep -E "^${k}=" .env | tail -1 | cut -d= -f2- | tr -d '"' || true)"
     [ -n "$v" ] && export "$k=$v"
   done

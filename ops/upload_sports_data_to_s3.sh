@@ -26,8 +26,8 @@ cd "$REPO"
 # which now has write access). Without this the aws CLI uses the ambient/default
 # chain and can fail with InvalidAccessKeyId.
 if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then set -a; [ -f .env ] && . ./.env; set +a; fi
-BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
-REGION="${AWS_REGION:-us-east-1}"
+BUCKET="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
+REGION="${AWS_REGION:-us-west-2}"
 DATA_PREFIX="${SPORTS_DATA_S3_PREFIX:-sports-data}"
 
 # data/sports subdir names (NOT the board prefixes): tennis lives under wta, golf under pga

@@ -34,8 +34,8 @@ from storage.market_data_store import (
 
 def main() -> None:
     trade_date = sys.argv[1] if len(sys.argv) > 1 else datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    bucket = os.getenv("S3_BUCKET", "pythia-ml-artifacts")
-    region = os.getenv("AWS_REGION", "us-east-1")
+    bucket = os.getenv("S3_BUCKET", "seekingbeta-ml-artifacts-555336569511")
+    region = os.getenv("AWS_REGION", "us-west-2")
     prefix = os.getenv("OPTIONS_ARCHIVE_S3_PREFIX", "options_archive").strip("/")
     s3_uri = f"s3://{bucket}/{prefix}/dt={trade_date}/options_features_{trade_date}.parquet"
 

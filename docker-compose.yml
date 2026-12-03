@@ -47,8 +47,8 @@ services:
       NUMEXPR_NUM_THREADS: ${NUMEXPR_NUM_THREADS:-1}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
       # S3 Configuration
-      S3_BUCKET: ${S3_BUCKET:-pythia-ml-artifacts}
-      AWS_REGION: ${AWS_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}
+      AWS_REGION: ${AWS_REGION:-us-west-2}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
       ARTIFACTS_DIR: /app/artifacts

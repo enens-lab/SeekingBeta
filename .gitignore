@@ -61,3 +61,7 @@ pythia_prophecy/data/predictions/
 
 # Server SSH keys (never commit)
 *.pem
+
+
+# Box-side .env backups (hold live secrets)
+.env.bak*

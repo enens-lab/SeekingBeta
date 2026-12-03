@@ -19,8 +19,8 @@ REPO="${SEEKINGBETA_REPO:-/home/ec2-user/seekingbeta}"
 cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
 . "$REPO/ops/lib_worker.sh"
-BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
-REGION="${AWS_REGION:-us-east-1}"
+BUCKET="${S3_BUCKET:-seekingbeta-ml-artifacts-555336569511}"
+REGION="${AWS_REGION:-us-west-2}"
 DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
 # NOTE: don't put the JSON default inline in ${1:-...} — bash matches the default's
 # first '}' as the end of the expansion and appends a stray '}', corrupting the JSON

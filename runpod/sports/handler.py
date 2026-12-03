@@ -49,14 +49,14 @@ import runpod
 # Bump on every worker-affecting change: the RunPod GitHub build is invisible from
 # the box, so ops polls {"type":"health"} until "build" reports the expected tag
 # before trusting a re-export to carry new code.
-HANDLER_BUILD = "2026-12-03.1"
+HANDLER_BUILD = "2026-12-03.2"
 
 REPO = Path(os.getenv("PYTHIA_REPO", "/work"))
 DIV = REPO / "pythia_divination"
 OUTPUT_DIR = REPO / "pythia_prophecy" / "frontend" / "src" / "data"
 
-S3_BUCKET = os.getenv("S3_BUCKET", "pythia-ml-artifacts")
-AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+S3_BUCKET = os.getenv("S3_BUCKET", "seekingbeta-ml-artifacts-555336569511")
+AWS_REGION = os.getenv("AWS_REGION", "us-west-2")
 SPORTS_DATA_PREFIX = os.getenv("SPORTS_DATA_S3_PREFIX", "sports-data").strip("/")
 ARTIFACTS_S3_URI = os.getenv("ARTIFACTS_S3_URI", f"s3://{S3_BUCKET}/artifacts/artifacts/")
 BOARDS_PREFIX = os.getenv("BOARDS_S3_PREFIX", "frontend-boards").strip("/")
@@ -383,6 +383,16 @@ def _train(payload):
     stays off) and default to Yahoo data (no Alpaca creds on the worker). Artifacts
     land in DIV/artifacts/<model>/<task>/ then sync to s3://.../artifacts/artifacts/ —
     the prefix the box auto-pulls via AUTO_DOWNLOAD_ARTIFACTS on the next divination start."""
+    # Pull the current artifacts first. A warm RunPod worker, and the persistent
+    # artifacts volume of the local runner (ops/run_worker_local.sh), may hold copies
+    # older than S3; the upload below syncs the WHOLE directory, so without this a
+    # stale file whose size differs would overwrite a newer one in S3.
+    try:
+        _sync_artifacts()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "exit_code": 0, "error": f"artifact sync failed: {exc}"}
+    started = time.time()
+
     env = dict(os.environ)
     env.setdefault("DATABASE_URL", "postgresql://unused:unused@127.0.0.1:5432/none")
     env["STORE_TRAINING"] = "0"
@@ -408,13 +418,16 @@ def _train(payload):
         return {"ok": False, "exit_code": rc, "cmd": " ".join(cmd), "log_tail": log[-2500:]}
 
     art = DIV / "artifacts"
-    if not art.exists() or not any(art.iterdir()):
+    # The directory always holds the synced artifacts now, so "produced" means files
+    # written by this run.
+    fresh = [p for p in art.rglob("*") if p.is_file() and p.stat().st_mtime >= started] if art.exists() else []
+    if not fresh:
         return {"ok": False, "exit_code": 0, "error": "no artifacts produced", "log_tail": log[-2000:]}
     rc2, _ = _run(["aws", "s3", "sync", str(art) + "/", ARTIFACTS_S3_URI,
                    "--region", AWS_REGION, "--only-show-errors"], REPO, SYNC_TIMEOUT_SEC)
     if rc2 != 0:
         return {"ok": False, "exit_code": 0, "error": f"artifact upload rc={rc2}", "log_tail": log[-1500:]}
-    trained = sorted(p.name for p in art.iterdir() if p.is_dir())
+    trained = sorted({p.relative_to(art).parts[0] for p in fresh if len(p.relative_to(art).parts) > 1})
     return {"ok": True, "exit_code": 0, "cmd": " ".join(cmd), "trained_models": trained,
             "artifacts_uri": ARTIFACTS_S3_URI, "log_tail": log[-1500:]}
 

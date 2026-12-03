@@ -102,15 +102,45 @@ ensure_image() {
     log "image build FAILED (or passed its ${BUILD_TIMEOUT}s ceiling)"
     return 1
   fi
-  # Remove older tags, and the untagged image a -dirty rebuild leaves behind (the
-  # Dockerfile's LABEL scopes that to worker images). --no-prune keeps their
-  # untagged parents: with the containerd image store those parent records ARE the
-  # layer cache, and deleting them made every other build reinstall torch and
-  # tensorflow (~10 min). What stays behind is ~3 MB of code layer per build.
-  { docker image ls "$IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "$IMAGE:$TAG" || true
-    docker image ls -q --filter dangling=true --filter "label=seekingbeta.worker=1"
-  } | xargs -r docker rmi --no-prune >/dev/null 2>&1 || true
-  log "built $IMAGE:$TAG"
+  ( set +e; remove_old_images ) >/dev/null 2>&1 || true
+  log "built $IMAGE:$TAG; images on disk: $(docker system df --format '{{.Size}} ({{.Reclaimable}} reclaimable)' 2>/dev/null | head -n 1)"
+}
+
+# An image and its ancestors (one record per classic-builder step), newest first.
+image_chain() {
+  local id="$1" n=0
+  while [ -n "$id" ] && [ "$n" -lt 64 ] && docker image inspect "$id" >/dev/null 2>&1; do
+    echo "$id"
+    id="$(docker image inspect -f '{{.Parent}}' "$id" 2>/dev/null)"
+    n=$((n + 1))
+  done
+}
+
+# Remove older tags, and the untagged image a -dirty rebuild leaves behind (the
+# Dockerfile's LABEL scopes that to worker images), each with the step records
+# only it uses. Plain `docker rmi` (default prune) also deleted the step records
+# the CURRENT image was built from under the containerd image store, so the next
+# build reinstalled torch/tensorflow (~25 min); `--no-prune` alone would keep
+# every replaced chain (a multi-GB pip layer per requirements change). So walk
+# each old image's parents and delete them --no-prune down to the first record
+# the current image still uses.
+remove_old_images() {
+  local keep ref top chain id
+  keep="$(image_chain "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")")"
+  { docker image ls "$IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "$IMAGE:$TAG"
+    docker image ls -q --no-trunc --filter dangling=true --filter "label=seekingbeta.worker=1"
+  } | while read -r ref; do
+    [ -n "$ref" ] || continue
+    top="$(docker image inspect -f '{{.Id}}' "$ref")" || continue
+    chain="$(image_chain "$top")"
+    docker rmi --no-prune "$ref" || continue                 # in use: keep it whole
+    docker image inspect "$top" >/dev/null 2>&1 && continue  # still tagged elsewhere
+    for id in $(printf '%s\n' "$chain" | tail -n +2); do
+      printf '%s\n' "$keep" | grep -qxF "$id" && break
+      [ "$(docker image inspect -f '{{len .RepoTags}}' "$id")" = "0" ] || break
+      docker rmi --no-prune "$id" || break
+    done
+  done
 }
 
 acquire_lock() {
@@ -119,6 +149,22 @@ acquire_lock() {
     log "another worker job still holds $LOCK after ${LOCK_WAIT}s"
     return 1
   fi
+  # Until a container runs, a signal just ends the script (and an orphan wait).
+  WPID=""
+  trap '[ -z "$WPID" ] || kill "$WPID" 2>/dev/null || true; log "interrupted"; exit 130' INT TERM HUP
+}
+
+# Trap action while a container runs: stop it, or, if it is not running yet, make
+# the starting `timeout docker run` give up and remove what it created.
+stop_run() {  # <container name> <pid of the background timeout>
+  if running "$1"; then
+    docker stop -t 20 "$1" >/dev/null 2>&1 || true
+  else
+    [ -z "$2" ] || kill -TERM "$2" 2>/dev/null || true
+    sleep 2; stop_if_running "$1" 20
+    docker rm -f "$1" >/dev/null 2>&1 || true
+  fi
+  log "signal: stopped $1"
 }
 
 running() { [ "$(docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = "true" ]; }
@@ -139,7 +185,9 @@ clear_containers() {
       left=$(( limit - age ))
       if [ "$left" -gt 0 ]; then
         log "container $name is still running without its shell (age ${age}s); waiting up to ${left}s"
-        timeout "$left" docker wait "$name" >/dev/null 2>&1 || true
+        # In the background so a signal reaches the early trap (which kills it).
+        timeout "$left" docker wait "$name" >/dev/null 2>&1 & WPID=$!
+        wait "$WPID" || true; WPID=""
       fi
       if running "$name"; then
         log "stopping orphaned container $name (age >= ${limit}s)"
@@ -168,6 +216,7 @@ for v in ${WORKER_PASS_ENV:-}; do ENV_ARGS+=(-e "$v"); done
 case "${1:-}" in
   --build)
     acquire_lock || exit 3
+    clear_containers || exit 3
     ensure_image
     exit 0;;
   --cmd)
@@ -183,15 +232,25 @@ case "${1:-}" in
     # Background + wait, like a job: Ctrl-C, a cron kill or a dropped SSH reaches
     # the trap, which stops the container. fd 9 (the lock) stays open in timeout +
     # docker run, and in this script until the stop below.
-    trap 'stop_if_running "$CNAME" 20; log "signal: stopped $CNAME"; exit 143' INT TERM HUP
+    CPID=""
+    trap 'stop_run "$CNAME" "$CPID"; exit 143' INT TERM HUP
+    START=$(date +%s)
     timeout --signal=TERM --kill-after=60 "$CMD_TIMEOUT" \
       docker run --rm --init --name "$CNAME" --network "$NETWORK" --memory 4g --memory-swap 4g --cpus "$CPUS" \
       "${ENV_ARGS[@]}" -e DATABASE_URL -w /work/pythia_divination "$IMAGE:$TAG" "$@" &
-    RC=0; wait $! || RC=$?
+    CPID=$!
+    RC=0; wait "$CPID" || RC=$?
+    ELAPSED=$(( $(date +%s) - START ))
     # The CLI can exit while the container runs on (kill-after path, a write error
     # on the log): stop it while we still hold the lock.
     stop_if_running "$CNAME"
-    [ "$RC" -eq 0 ] || log "--cmd exited rc=$RC (124/137 = hit the ${CMD_TIMEOUT}s ceiling)"
+    if [ "$RC" -eq 124 ] || { [ "$RC" -eq 137 ] && [ "$ELAPSED" -ge "$CMD_TIMEOUT" ]; }; then
+      log "--cmd hit its ${CMD_TIMEOUT}s ceiling (rc=$RC)"
+    elif [ "$RC" -eq 137 ]; then
+      log "--cmd was OOM-killed at the 4g memory cap (rc=137)"
+    elif [ "$RC" -ne 0 ]; then
+      log "--cmd exited rc=$RC"
+    fi
     exit "$RC";;
   "")
     log "usage: ops/run_worker_local.sh '<job json>' | --cmd <command...> | --build"
@@ -221,10 +280,9 @@ ensure_image || { fail_json "worker image build failed (see $BUILD_LOG)"; exit 1
 
 OUT="$(mktemp)"
 cleanup() { rm -f "$OUT"; }
-# docker stop first: nothing before it may fail.
-stop_container() { stop_if_running "$NAME" 20; log "signal: stopped $NAME"; cleanup; exit 143; }
+CPID=""
 trap cleanup EXIT
-trap stop_container INT TERM HUP
+trap 'stop_run "$NAME" "$CPID"; cleanup; exit 143' INT TERM HUP
 
 log "job type=$JTYPE image=$IMAGE:$TAG memory=$MEM cpus=$CPUS timeout=${JOB_TIMEOUT}s"
 START=$(date +%s)
@@ -239,7 +297,8 @@ timeout --signal=TERM --kill-after=60 "$JOB_TIMEOUT" docker run --rm --init --na
   -v seekingbeta_worker_sports_data:/work/pythia_divination/data/sports \
   -v seekingbeta_worker_artifacts:/work/pythia_divination/artifacts \
   "$IMAGE:$TAG" python -u /work/run_local.py "$BODY" > "$OUT" &
-RC=0; wait $! || RC=$?
+CPID=$!
+RC=0; wait "$CPID" || RC=$?
 ELAPSED=$(( $(date +%s) - START ))
 TIMED_OUT=0
 if [ "$RC" -eq 124 ] || { [ "$RC" -eq 137 ] && [ "$ELAPSED" -ge "$JOB_TIMEOUT" ]; }; then

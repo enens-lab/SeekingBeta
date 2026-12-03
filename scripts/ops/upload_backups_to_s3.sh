@@ -26,10 +26,10 @@ cd "$ROOT_DIR"
 # Import ONLY the AWS credentials from .env. Sourcing the whole file clobbered the
 # S3_BUCKET the cron passes in (the .env S3_BUCKET is the ML-artifacts bucket), so
 # the first run tried to write backups into pythia-ml-artifacts and was denied.
-# KEY=value, export KEY=value, quoted values and CRLF line endings, as `source` sees them.
+# One value exactly as `set -a; . ./.env` (what the other ops scripts do) sees it,
+# read in a clean shell so nothing else from .env (its S3_BUCKET) leaks in here.
 env_value() {
-  grep -E "^(export[[:space:]]+)?$1=" .env | tail -1 | cut -d= -f2- | tr -d '\r' \
-    | sed -e "s/^[\"']//" -e "s/[\"']\$//" || true
+  env -i PATH="$PATH" bash -c 'set -a; . ./.env >/dev/null 2>&1; printf "%s" "${!1-}"' _ "$1" | tr -d '\r' || true
 }
 if [ -f .env ]; then
   # Keys: the caller's pair only when BOTH are set, else both from .env (never a
@@ -38,9 +38,7 @@ if [ -f .env ]; then
     for k in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
       v="$(env_value "$k")"; [ -n "$v" ] && export "$k=$v"
     done
-    # Long-term .env keys: no stray session token, and no profile that the throwaway
-    # AWS_CONFIG_FILE below does not define.
-    unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+    unset AWS_SESSION_TOKEN   # long-term .env keys carry no session token
   fi
   # Region: the caller's wins. .env's AWS_REGION is the artifacts bucket's region,
   # while the backups bucket lives elsewhere (the cron line passes its region).
@@ -69,6 +67,9 @@ fi
 # upload flow, so anything above the CLI's 8MB default threshold (the ~13MB
 # postgres dumps) was denied while the ~4MB SQLite copies went through. Raise the
 # threshold via a throwaway CLI config rather than touching ~/.aws on the host.
+# Keys come from the environment, and the throwaway AWS_CONFIG_FILE below defines
+# no profile, so a stray AWS_PROFILE could only break the upload.
+if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then unset AWS_PROFILE AWS_DEFAULT_PROFILE; fi
 AWS_CLI_TMP="$(mktemp -d)"; trap 'rm -rf "$AWS_CLI_TMP"' EXIT
 printf '[default]\ns3 =\n  multipart_threshold = 256MB\n' > "$AWS_CLI_TMP/config"
 export AWS_CONFIG_FILE="$AWS_CLI_TMP/config"

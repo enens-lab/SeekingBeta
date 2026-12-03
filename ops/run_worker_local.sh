@@ -125,13 +125,18 @@ image_chain() {
 # each old image's parents and delete them --no-prune down to the first record
 # the current image still uses.
 remove_old_images() {
-  local keep ref top chain id
+  local keep ref top chain id n
   keep="$(image_chain "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")")"
+  # Only with the whole current chain in hand (it ends at the tagged base image):
+  # a chain cut short by a daemon hiccup would let the walk delete our own cache.
+  n="$(docker image inspect -f '{{len .RepoTags}}' "$(printf '%s\n' "$keep" | tail -n 1)" 2>/dev/null)"
+  [ -n "$n" ] && [ "$n" -gt 0 ] || return 0
   { docker image ls "$IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "$IMAGE:$TAG"
     docker image ls -q --no-trunc --filter dangling=true --filter "label=seekingbeta.worker=1"
   } | while read -r ref; do
     [ -n "$ref" ] || continue
     top="$(docker image inspect -f '{{.Id}}' "$ref")" || continue
+    printf '%s\n' "$keep" | grep -qxF "$top" && continue    # part of the current image
     chain="$(image_chain "$top")"
     docker rmi --no-prune "$ref" || continue                 # in use: keep it whole
     docker image inspect "$top" >/dev/null 2>&1 && continue  # still tagged elsewhere
@@ -161,7 +166,7 @@ stop_run() {  # <container name> <pid of the background timeout>
     docker stop -t 20 "$1" >/dev/null 2>&1 || true
   else
     [ -z "$2" ] || kill -TERM "$2" 2>/dev/null || true
-    sleep 2; stop_if_running "$1" 20
+    sleep 2 || true; stop_if_running "$1" 20
     docker rm -f "$1" >/dev/null 2>&1 || true
   fi
   log "signal: stopped $1"

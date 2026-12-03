@@ -29,7 +29,8 @@ cd "$ROOT_DIR"
 # One value exactly as `set -a; . ./.env` (what the other ops scripts do) sees it,
 # read in a clean shell so nothing else from .env (its S3_BUCKET) leaks in here.
 env_value() {
-  env -i PATH="$PATH" bash -c 'set -a; . ./.env >/dev/null 2>&1; printf "%s" "${!1-}"' _ "$1" | tr -d '\r' || true
+  env -i PATH="$PATH" HOME="${HOME:-}" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" \
+    bash -c 'set -a; . ./.env >/dev/null 2>&1; printf "%s" "${!1-}"' _ "$1" | tr -d '\r' || true
 }
 if [ -f .env ]; then
   # Keys: the caller's pair only when BOTH are set, else both from .env (never a
@@ -39,6 +40,7 @@ if [ -f .env ]; then
       v="$(env_value "$k")"; [ -n "$v" ] && export "$k=$v"
     done
     unset AWS_SESSION_TOKEN   # long-term .env keys carry no session token
+    [ -n "${AWS_ACCESS_KEY_ID:-}" ] || echo "[upload] WARN: no AWS keys in the environment or .env; the CLI falls back to ~/.aws" >&2
   fi
   # Region: the caller's wins. .env's AWS_REGION is the artifacts bucket's region,
   # while the backups bucket lives elsewhere (the cron line passes its region).

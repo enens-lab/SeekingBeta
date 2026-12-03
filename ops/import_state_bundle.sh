@@ -25,12 +25,14 @@ DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
 WORK="$(mktemp -d)"
 SERVICES_STOPPED=0
 on_exit() {
-  local rc=$?
-  rm -rf "$WORK"
+  local rc=$? msg
   if [ "$SERVICES_STOPPED" = 1 ]; then
-    echo "[import-state] ABORTED (rc=$rc) with postgres/prophecy-api/frontend STOPPED and the volumes possibly half-restored." >&2
-    echo "[import-state] Fix the cause and re-run with FORCE=1 (the bundle is unchanged), or start them: docker compose up -d postgres prophecy-api frontend" >&2
+    if [ -f "$WORK/crontab.paused" ]; then crontab "$WORK/crontab.paused" 2>/dev/null || true; fi
+    msg="ABORTED (rc=$rc) with postgres/prophecy-api/frontend possibly stopped and the volumes possibly half-restored. Fix the cause and re-run with FORCE=1 (the bundle is unchanged), or start them: cd $REPO && $DC up -d --no-build postgres prophecy-api frontend"
+    echo "[import-state] $msg" >&2
+    logger -t import-state "$msg" 2>/dev/null || true
   fi
+  rm -rf "$WORK"
 }
 trap on_exit EXIT
 
@@ -70,6 +72,11 @@ fi
 tar xzf "$BUNDLE" -C "$WORK"
 B="$WORK/bundle"
 [ -f "$B/MANIFEST" ] && { log "bundle:"; sed 's/^/  /' "$B/MANIFEST"; }
+# A corrupt volume archive must stop the import before anything is copied in.
+for vol in postgres_data prophecy_data; do
+  [ ! -f "$B/volumes/${vol}.tgz" ] || gzip -t "$B/volumes/${vol}.tgz" \
+    || { log "bundle volume ${vol}.tgz is corrupt; nothing changed"; exit 1; }
+done
 
 log "files"
 cp "$B/.env" .env && chmod 600 .env
@@ -107,13 +114,11 @@ fi
 # them: a volume created by hand makes `up` complain it "was not created by
 # Docker Compose". --no-start creates containers + volumes without running them.
 if [ -n "$HAS_DATA" ]; then
-  # FORCE=1 on a box in use: never swap a data directory under a running database.
-  for vol in postgres_data prophecy_data; do
-    [ ! -f "$B/volumes/${vol}.tgz" ] || gzip -t "$B/volumes/${vol}.tgz" \
-      || { log "bundle volume ${vol}.tgz is corrupt; services left running"; exit 1; }
-  done
-  log "FORCE=1: stopping postgres, prophecy-api and frontend before replacing their volumes"
+  # FORCE=1 on a box in use: never swap a data directory under a running database,
+  # and keep cron (which can start or exec into them) out of the window.
+  log "FORCE=1: pausing cron, stopping postgres, prophecy-api and frontend before replacing their volumes"
   SERVICES_STOPPED=1
+  if crontab -l > "$WORK/crontab.paused" 2>/dev/null; then crontab -r; else rm -f "$WORK/crontab.paused"; fi
   $DC stop postgres prophecy-api frontend 2>&1 | sed 's/^/  /'
 fi
 
@@ -125,7 +130,8 @@ for vol in postgres_data prophecy_data; do
   src="$B/volumes/${vol}.tgz"; [ -f "$src" ] || { log "  no $vol in bundle; skipping"; continue; }
   name="${PROJECT}_${vol}"
   docker volume inspect "$name" >/dev/null 2>&1 || docker volume create "$name" >/dev/null
-  [ -z "$(docker ps -q --filter volume="$name")" ] || { log "  $name is still mounted by a running container; stopping here"; exit 1; }
+  users="$(docker ps -q --filter volume="$name")" || { log "  cannot list containers; stopping here"; exit 1; }
+  [ -z "$users" ] || { log "  $name is still mounted by a running container; stopping here"; exit 1; }
   docker run --rm -v "$name":/data -v "$(dirname "$src")":/in:ro alpine sh -c "find /data -mindepth 1 -delete; tar xzf /in/${vol}.tgz -C /data"
   log "  restored $name ($(docker run --rm -v "$name":/data alpine sh -c 'du -sh /data | cut -f1'))"
 done
@@ -133,6 +139,10 @@ done
 log "start (postgres, prophecy-api, frontend)"
 $DC up -d --no-build postgres prophecy-api frontend
 SERVICES_STOPPED=0
+# The bundle's crontab is installed below; without one, put the paused one back.
+if [ -f "$WORK/crontab.paused" ] && ! { [ -f "$B/crontab.txt" ] && [ -s "$B/crontab.txt" ]; }; then
+  crontab "$WORK/crontab.paused" && log "cron resumed"
+fi
 for i in $(seq 1 30); do $DC ps --format '{{.Name}} {{.Status}}' | grep pythia-prophecy | grep -q healthy && break; sleep 4; done
 $DC ps --format 'table {{.Name}}\t{{.Status}}'
 

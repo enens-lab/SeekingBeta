@@ -10,6 +10,10 @@
 # (pythia_divination/artifacts/**) are NOT baked in — they're gitignored, kept lean
 # via .dockerignore, and synced from S3 at runtime by handler.py. Code-only image.
 FROM python:3.12-slim
+# Right after FROM, so every step's image record carries it: ops/run_worker_local.sh
+# finds replaced or half-removed worker images by this label. Constant, so it never
+# invalidates the layer cache.
+LABEL seekingbeta.worker="1"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHIA_REPO=/work \
@@ -41,9 +45,5 @@ RUN rm -rf /work/pythia_divination/data/sports /work/pythia_divination/data/univ
 COPY runpod/sports/handler.py /work/handler.py
 # Same image, no RunPod: ops/run_worker_local.sh runs one job via run_local.py on the box.
 COPY runpod/sports/run_local.py /work/run_local.py
-
-# Last, so it never invalidates the cached dependency layers. ops/run_worker_local.sh
-# prunes untagged images with this label after a rebuild.
-LABEL seekingbeta.worker="1"
 
 CMD ["python", "-u", "/work/handler.py"]

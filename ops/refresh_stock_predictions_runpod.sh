@@ -23,8 +23,9 @@ set -euo pipefail
 # Cron (weekdays after the close; the options archive runs 21:30, keep them apart):
 #   15 22 * * 1-5 cd /home/ec2-user/seekingbeta && ops/refresh_stock_predictions_runpod.sh >> logs/refresh_stock_predictions.log 2>&1
 #
-# Requires in $REPO/.env: RUNPOD_API_KEY, RUNPOD_SPORTS_ENDPOINT_ID, S3_BUCKET,
-# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION.
+# Requires in $REPO/.env: S3_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION,
+# and RUNPOD_API_KEY + RUNPOD_SPORTS_ENDPOINT_ID, or WORKER_RUNNER=local to run step 2
+# on this box in the same worker image (ops/run_worker_local.sh).
 #
 # Usage:
 #   ops/refresh_stock_predictions_runpod.sh              # core universe + extras
@@ -34,6 +35,7 @@ set -euo pipefail
 REPO="${SEEKINGBETA_REPO:-/home/ec2-user/seekingbeta}"
 cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
+. "$REPO/ops/lib_worker.sh"
 
 BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
 REGION="${AWS_REGION:-us-east-1}"
@@ -41,8 +43,7 @@ BOARDS_PREFIX="${BOARDS_S3_PREFIX:-frontend-boards}"
 FILE_NAME="stock_predictions_latest.json"
 [ -n "${STOCK_SWEEP_LIMIT:-}" ] && FILE_NAME="stock_predictions_smoke.json"
 DEST_DIR="pythia_prophecy/data/predictions"
-POLL_INTERVAL="${RUNPOD_POLL_INTERVAL_SEC:-30}"
-POLL_MAX="${RUNPOD_POLL_MAX:-80}"          # 80 * 30s = 40 min ceiling (sweep deadline is 25 min)
+POLL_MAX="${RUNPOD_POLL_MAX:-80}"          # 80 * 30s = 40 min ceiling (sweep deadline is 25 min; RunPod only)
 UNIVERSE="${STOCK_SWEEP_UNIVERSE:-core}"
 MODELS="${STOCK_SWEEP_MODELS:-lstm_5d,lstm_jackpot,lstm_quant}"
 HOMEPAGE="${HOME_CACHE_TICKERS:-AAPL,MSFT,GOOGL,AMZN,NVDA,TSLA,META}"
@@ -52,10 +53,6 @@ SYNC_ONLY=0; [ "${1:-}" = "--sync-only" ] && SYNC_ONLY=1
 log() { echo "[stock-sweep] $(date -u +%FT%TZ) $*"; }
 
 if [ "$SYNC_ONLY" -eq 0 ]; then
-  : "${RUNPOD_API_KEY:?set RUNPOD_API_KEY in .env}"
-  : "${RUNPOD_SPORTS_ENDPOINT_ID:?set RUNPOD_SPORTS_ENDPOINT_ID in .env}"
-  BASE="https://api.runpod.ai/v2/${RUNPOD_SPORTS_ENDPOINT_ID}"
-
   # --- 1. extra tickers: homepage + tier lists + user watchlists (SQLite in prophecy) ---
   # Importing api.service emits JSON log lines on stdout, so keep only the LAST
   # line (the ticker list) and let everything else go to stderr/the log.
@@ -100,28 +97,12 @@ PY
   MODELS_JSON=$(printf '%s' "$MODELS" | python3 -c 'import sys,json;print(json.dumps([m for m in sys.stdin.read().strip().split(",") if m]))')
   HOME_JSON=$(printf '%s' "$HOMEPAGE" | python3 -c 'import sys,json;print(json.dumps([t.strip().upper() for t in sys.stdin.read().strip().split(",") if t.strip()]))')
   BODY="{\"input\":{\"type\":\"stock_predictions\",\"universe\":\"$UNIVERSE\",\"models\":$MODELS_JSON,\"homepage_tickers\":$HOME_JSON,\"tickers\":$EXTRA_JSON$LIMIT_JSON}}"
-  log "submitting job: universe=$UNIVERSE models=$MODELS extras=$EXTRA_COUNT${STOCK_SWEEP_LIMIT:+ limit=$STOCK_SWEEP_LIMIT}"
-  RESP=$(curl -s -X POST "$BASE/run" -H "Authorization: Bearer $RUNPOD_API_KEY" -H "Content-Type: application/json" -d "$BODY")
-  JOB_ID=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
-  [ -n "$JOB_ID" ] || { log "no job id; response: $RESP"; exit 1; }
-  log "job id: $JOB_ID; polling every ${POLL_INTERVAL}s"
-
-  STATUS=""
-  for i in $(seq 1 "$POLL_MAX"); do
-    sleep "$POLL_INTERVAL"
-    ST=$(curl -s "$BASE/status/$JOB_ID" -H "Authorization: Bearer $RUNPOD_API_KEY")
-    STATUS=$(printf '%s' "$ST" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
-    echo "  [$i] status=$STATUS"
-    case "$STATUS" in
-      COMPLETED)
-        printf '%s' "$ST" | python3 -c 'import sys,json;o=json.load(sys.stdin).get("output") or {};print("  ok=%s summary=%s boards=%s" % (o.get("ok"), json.dumps(o.get("summary")), o.get("boards"))); print((o.get("error") or "")[:300])' 2>/dev/null || true
-        OK=$(printf '%s' "$ST" | python3 -c 'import sys,json;print(str((json.load(sys.stdin).get("output") or {}).get("ok")).lower())' 2>/dev/null || echo false)
-        [ "$OK" = "true" ] || { log "worker reported ok=false; not installing"; exit 1; }
-        break;;
-      FAILED|CANCELLED|TIMED_OUT) log "job $STATUS: $ST"; exit 1;;
-    esac
-  done
-  [ "$STATUS" = "COMPLETED" ] || { log "timed out after $((POLL_INTERVAL*POLL_MAX))s"; exit 1; }
+  log "submitting job: universe=$UNIVERSE models=$MODELS extras=$EXTRA_COUNT${STOCK_SWEEP_LIMIT:+ limit=$STOCK_SWEEP_LIMIT} runner=${WORKER_RUNNER:-runpod}"
+  worker_job stock-sweep "$BODY" "$POLL_MAX"
+  [ "$WORKER_STATUS" = "COMPLETED" ] || { log "job ${WORKER_STATUS:-not completed}: ${WORKER_STATUS_JSON:0:3000}"; exit 1; }
+  printf '%s' "$WORKER_STATUS_JSON" | python3 -c 'import sys,json;o=json.load(sys.stdin).get("output") or {};print("  ok=%s summary=%s boards=%s" % (o.get("ok"), json.dumps(o.get("summary")), o.get("boards"))); print((o.get("error") or "")[:300])' 2>/dev/null || true
+  OK=$(printf '%s' "$WORKER_STATUS_JSON" | python3 -c 'import sys,json;print(str((json.load(sys.stdin).get("output") or {}).get("ok")).lower())' 2>/dev/null || echo false)
+  [ "$OK" = "true" ] || { log "worker reported ok=false; not installing"; exit 1; }
 fi
 
 # --- 3. pull, validate, install atomically ---

@@ -15,8 +15,10 @@ set -euo pipefail
 #      pythia_prophecy/frontend/src/data/
 #   4. rebuild prophecy-api (bakes the JSON) + reload nginx
 #
-# Requires in $REPO/.env (never committed): RUNPOD_API_KEY, RUNPOD_SPORTS_ENDPOINT_ID,
-# S3_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION.
+# Requires in $REPO/.env (never committed): S3_BUCKET, AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY, AWS_REGION, and either RUNPOD_API_KEY + RUNPOD_SPORTS_ENDPOINT_ID
+# or WORKER_RUNNER=local (steps 1-2 then run on this box in the same worker image,
+# see ops/run_worker_local.sh; everything after is unchanged).
 #
 # Usage:
 #   ops/refresh_sports_runpod.sh                 # default: ["mlb"]
@@ -26,38 +28,19 @@ set -euo pipefail
 REPO="${SEEKINGBETA_REPO:-/home/ec2-user/seekingbeta}"
 cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
+. "$REPO/ops/lib_worker.sh"
 
-: "${RUNPOD_API_KEY:?set RUNPOD_API_KEY in .env}"
-: "${RUNPOD_SPORTS_ENDPOINT_ID:?set RUNPOD_SPORTS_ENDPOINT_ID in .env}"
 BUCKET="${S3_BUCKET:-pythia-ml-artifacts}"
 REGION="${AWS_REGION:-us-east-1}"
 BOARDS_PREFIX="${BOARDS_S3_PREFIX:-frontend-boards}"
 SPORTS_JSON="${1:-[\"mlb\"]}"
-POLL_INTERVAL="${RUNPOD_POLL_INTERVAL_SEC:-30}"
-POLL_MAX="${RUNPOD_POLL_MAX:-120}"   # 120 * 30s = 60 min ceiling
-BASE="https://api.runpod.ai/v2/${RUNPOD_SPORTS_ENDPOINT_ID}"
+POLL_MAX="${RUNPOD_POLL_MAX:-120}"   # 120 * 30s = 60 min ceiling (RunPod only)
 DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
 
-echo "[runpod-sports] $(date -u +%FT%TZ) submitting job: sports=$SPORTS_JSON"
-RESP=$(curl -s -X POST "$BASE/run" \
-  -H "Authorization: Bearer $RUNPOD_API_KEY" -H "Content-Type: application/json" \
-  -d "{\"input\":{\"type\":\"sports_export\",\"sports\":$SPORTS_JSON}}")
-JOB_ID=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
-[ -n "$JOB_ID" ] || { echo "[runpod-sports] no job id; response: $RESP"; exit 1; }
-echo "[runpod-sports] job id: $JOB_ID; polling every ${POLL_INTERVAL}s..."
-
-STATUS=""
-for i in $(seq 1 "$POLL_MAX"); do
-  sleep "$POLL_INTERVAL"
-  ST=$(curl -s "$BASE/status/$JOB_ID" -H "Authorization: Bearer $RUNPOD_API_KEY")
-  STATUS=$(printf '%s' "$ST" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
-  echo "  [$i] status=$STATUS"
-  case "$STATUS" in
-    COMPLETED) printf '%s' "$ST" | python3 -m json.tool 2>/dev/null | tail -40 || true; break;;
-    FAILED|CANCELLED|TIMED_OUT) echo "[runpod-sports] job $STATUS: $ST"; exit 1;;
-  esac
-done
-[ "$STATUS" = "COMPLETED" ] || { echo "[runpod-sports] timed out after $((POLL_INTERVAL*POLL_MAX))s"; exit 1; }
+echo "[runpod-sports] $(date -u +%FT%TZ) submitting job: sports=$SPORTS_JSON (runner=${WORKER_RUNNER:-runpod})"
+worker_job runpod-sports "{\"input\":{\"type\":\"sports_export\",\"sports\":$SPORTS_JSON}}" "$POLL_MAX"
+[ "$WORKER_STATUS" = "COMPLETED" ] || { echo "[runpod-sports] job ${WORKER_STATUS:-not completed}: ${WORKER_STATUS_JSON:0:3000}"; exit 1; }
+printf '%s' "$WORKER_STATUS_JSON" | python3 -m json.tool 2>/dev/null | tail -40 || true
 
 DATA_DIR="pythia_prophecy/frontend/src/data"
 

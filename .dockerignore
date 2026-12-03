@@ -33,6 +33,16 @@ pythia_prophecy/frontend/src/data/
 *.jks
 keystore.properties
 
+# Box-only state that the worker image never COPYs. Since WORKER_RUNNER=local builds
+# this image ON the web box (ops/run_worker_local.sh), keep Postgres dumps, logs and
+# the user SQLite DB out of the build context too: they would be sent to the daemon
+# on every build and are private.
+backups/
+logs/
+archive/
+pythia_prophecy/
+pythia_divination/logs/
+
 # Misc large/irrelevant
 *.mp4
 *.pptx

@@ -160,3 +160,25 @@ Cron on the box (weekdays after the close, apart from the 21:30 options archive)
 ```
 15 22 * * 1-5 cd /home/ec2-user/seekingbeta && ops/refresh_stock_predictions_runpod.sh >> logs/refresh_stock_predictions.log 2>&1
 ```
+
+## Running the jobs on the web box instead (WORKER_RUNNER=local)
+
+Since the 2026-12 move to the larger Lightsail box (16 GB), the same image can run on
+the box itself, no RunPod endpoint needed. Set `WORKER_RUNNER=local` in the box `.env`;
+the cron scripts (`ops/refresh_sports_runpod.sh`, `ops/refresh_stock_predictions_runpod.sh`,
+`ops/refresh_options_runpod.sh`, `ops/train_runpod.sh`) keep their names and their
+sync/validate/install steps, and only the "submit + poll" step changes
+(`ops/lib_worker.sh` -> `ops/run_worker_local.sh` -> `run_local.py` -> `handler.handler`).
+
+- The image is built on the box on first use and rebuilt when `pythia_divination/` or
+  `runpod/sports/` changes (tag = their git tree hashes). `ops/run_worker_local.sh --build`
+  builds it ahead of time; the build log is `logs/worker_build.log`.
+- Hard memory cap `WORKER_MEMORY` (default `10g`, no swap) and `WORKER_CPUS` (default 3):
+  a runaway export is OOM-killed in its own cgroup and the site stays up.
+- One job at a time (flock + a fixed container name); S3 inputs persist in the docker
+  volumes `seekingbeta_worker_sports_data` and `seekingbeta_worker_artifacts`.
+- Smoke test: `ops/run_worker_local.sh '{"input":{"type":"health"}}'` prints the handler's
+  JSON (with `build`) as the last stdout line.
+- The options ingest runs in the worker image on the compose network
+  (`ops/run_worker_local.sh --cmd python scripts/ingest_options_archive.py`), so the box
+  needs no divination image.

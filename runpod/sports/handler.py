@@ -49,7 +49,7 @@ import runpod
 # Bump on every worker-affecting change: the RunPod GitHub build is invisible from
 # the box, so ops polls {"type":"health"} until "build" reports the expected tag
 # before trusting a re-export to carry new code.
-HANDLER_BUILD = "2026-11-10.1"
+HANDLER_BUILD = "2026-12-03.1"
 
 REPO = Path(os.getenv("PYTHIA_REPO", "/work"))
 DIV = REPO / "pythia_divination"
@@ -533,4 +533,10 @@ def handler(job):
     raise ValueError(f"Unsupported type: {jtype!r} (expected sports_export | stock_predictions | options_archive | train | health)")
 
 
-runpod.serverless.start({"handler": handler})
+
+# RunPod runs this file as the container CMD (`python -u /work/handler.py`), so the
+# serverless loop starts exactly as before. run_local.py imports the module instead
+# (ops/run_worker_local.sh, WORKER_RUNNER=local on the web box) and calls handler()
+# directly, which must not start the RunPod loop.
+if __name__ == "__main__":
+    runpod.serverless.start({"handler": handler})

@@ -17,7 +17,9 @@ set -euo pipefail
 # both write Postgres — set OPTIONS_ARCHIVE_ENABLED=false in .env and recreate
 # divination-api.
 #
-# Requires in .env: RUNPOD_API_KEY, RUNPOD_SPORTS_ENDPOINT_ID, S3_BUCKET, AWS creds.
+# Requires in .env: S3_BUCKET, AWS creds, and RUNPOD_API_KEY + RUNPOD_SPORTS_ENDPOINT_ID
+# or WORKER_RUNNER=local (the sweep AND the ingest then run on this box in the worker
+# image, see ops/run_worker_local.sh; no divination image needed).
 # Usage:
 #   ops/refresh_options_runpod.sh                  # full universe
 #   ops/refresh_options_runpod.sh '["AAPL","MSFT"]'  # subset (testing)
@@ -25,44 +27,33 @@ set -euo pipefail
 REPO="${SEEKINGBETA_REPO:-/home/ec2-user/seekingbeta}"
 cd "$REPO"
 set -a; [ -f .env ] && . ./.env; set +a
-: "${RUNPOD_API_KEY:?set RUNPOD_API_KEY in .env}"
-: "${RUNPOD_SPORTS_ENDPOINT_ID:?set RUNPOD_SPORTS_ENDPOINT_ID in .env}"
-BASE="https://api.runpod.ai/v2/${RUNPOD_SPORTS_ENDPOINT_ID}"
+. "$REPO/ops/lib_worker.sh"
 DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
 TICKERS_JSON="${1:-null}"
-POLL_INTERVAL="${RUNPOD_POLL_INTERVAL_SEC:-30}"
-POLL_MAX="${RUNPOD_OPTIONS_POLL_MAX:-260}"   # 260 * 30s ≈ 2.1h ceiling (full-universe sweep)
+POLL_MAX="${RUNPOD_OPTIONS_POLL_MAX:-260}"   # 260 * 30s ≈ 2.1h ceiling (full-universe sweep; RunPod only)
 
 if [ "$TICKERS_JSON" = "null" ]; then
   BODY='{"input":{"type":"options_archive"}}'
 else
   BODY="{\"input\":{\"type\":\"options_archive\",\"tickers\":$TICKERS_JSON}}"
 fi
-echo "[runpod-options] $(date -u +%FT%TZ) submitting options_archive (tickers=$TICKERS_JSON)"
-RESP=$(curl -s -X POST "$BASE/run" -H "Authorization: Bearer $RUNPOD_API_KEY" \
-  -H "Content-Type: application/json" -d "$BODY")
-JOB_ID=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
-[ -n "$JOB_ID" ] || { echo "[runpod-options] no job id; response: $RESP"; exit 1; }
-echo "[runpod-options] job id: $JOB_ID; polling every ${POLL_INTERVAL}s..."
-
-STATUS=""
-for i in $(seq 1 "$POLL_MAX"); do
-  sleep "$POLL_INTERVAL"
-  ST=$(curl -s "$BASE/status/$JOB_ID" -H "Authorization: Bearer $RUNPOD_API_KEY")
-  STATUS=$(printf '%s' "$ST" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
-  echo "  [$i] status=$STATUS"
-  case "$STATUS" in
-    COMPLETED) printf '%s' "$ST" | python3 -m json.tool 2>/dev/null | tail -25 || true; break;;
-    FAILED|CANCELLED|TIMED_OUT) echo "[runpod-options] job $STATUS: $ST"; exit 1;;
-  esac
-done
-[ "$STATUS" = "COMPLETED" ] || { echo "[runpod-options] timed out after $((POLL_INTERVAL*POLL_MAX))s"; exit 1; }
+echo "[runpod-options] $(date -u +%FT%TZ) submitting options_archive (tickers=$TICKERS_JSON, runner=${WORKER_RUNNER:-runpod})"
+worker_job runpod-options "$BODY" "$POLL_MAX"
+[ "$WORKER_STATUS" = "COMPLETED" ] || { echo "[runpod-options] job ${WORKER_STATUS:-not completed}: ${WORKER_STATUS_JSON:0:3000}"; exit 1; }
+printf '%s' "$WORKER_STATUS_JSON" | python3 -m json.tool 2>/dev/null | tail -25 || true
 
 # Run the ingest in a one-off divination container with the HOST repo mounted, so it
 # uses the current scripts/ (not the baked image, which predates this script) while
 # still being on the compose network (DATABASE_URL=postgres:5432 resolves) with the
 # service env (.env: DATABASE_URL, AWS creds, S3_BUCKET).
-echo "[runpod-options] ingest parquet -> Postgres (one-off divination container, host repo mounted)"
-$DC run --rm -T -v "$REPO":/work -w /work/pythia_divination divination-api \
-  python scripts/ingest_options_archive.py
+if [ "${WORKER_RUNNER:-runpod}" = "local" ]; then
+  # The web box has no divination image any more; the worker image carries the same
+  # divination code + deps, and --cmd joins it to the compose network with DATABASE_URL.
+  echo "[runpod-options] ingest parquet -> Postgres (worker image on the compose network)"
+  "$REPO/ops/run_worker_local.sh" --cmd python scripts/ingest_options_archive.py
+else
+  echo "[runpod-options] ingest parquet -> Postgres (one-off divination container, host repo mounted)"
+  $DC run --rm -T -v "$REPO":/work -w /work/pythia_divination divination-api \
+    python scripts/ingest_options_archive.py
+fi
 echo "[runpod-options] $(date -u +%FT%TZ) done"

@@ -39,5 +39,7 @@ RUN rm -rf /work/pythia_divination/data/sports /work/pythia_divination/data/univ
                 /work/pythia_prophecy/frontend/src/data
 
 COPY runpod/sports/handler.py /work/handler.py
+# Same image, no RunPod: ops/run_worker_local.sh runs one job via run_local.py on the box.
+COPY runpod/sports/run_local.py /work/run_local.py
 
 CMD ["python", "-u", "/work/handler.py"]
